@@ -25,6 +25,7 @@ from pathlib import Path
 from threading import Lock
 from zoneinfo import ZoneInfo
 
+from hk_jobs.adapters.workday import WorkdayAdapter
 from hk_jobs.cli import PipelineArgs
 from hk_jobs.config import load_companies
 from hk_jobs.enrich import enrich_all
@@ -319,7 +320,18 @@ def _run_company(
         # Scope soft-delete to this run's source so a company scraped from two
         # sources under one slug (e.g. a JobsDB entry AND an eFinancialCareers
         # entry both slug 'aia-hk') doesn't deactivate the other source's rows.
-        deactivated = store.mark_inactive_for_run(
+        deactivated = 0
+        if isinstance(adapter, WorkdayAdapter) and adapter.closed_source_ids:
+            closed_ids = sorted(adapter.closed_source_ids)
+            deactivated = store.deactivate(
+                ((source, source_id) for source_id in closed_ids),
+                reason="workday-detail-closed",
+            )
+            logger.info(
+                "%s: Workday detail reported closed: %s (%d active listings retired)",
+                cfg.name, ", ".join(closed_ids), deactivated,
+            )
+        deactivated += store.mark_inactive_for_run(
             cfg.slug, run_time, new_job_count=len(jobs),
             source=getattr(adapter, "source_name", None),
         )

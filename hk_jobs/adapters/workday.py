@@ -141,6 +141,7 @@ class WorkdayAdapter(BaseAdapter):
         # and the keyword half would silently re-truncate the facet's results.
         self.applied_facets = applied_facets or {}
         self.fetch_details = fetch_details
+        self.closed_source_ids: set[str] = set()
         # For a tenant whose own location strings are internal office codes
         # (HKEX: "HK-TKO 5/F", or blank), and whose `applied_facets` already
         # guarantee every result is in one place, store that place instead.
@@ -154,12 +155,14 @@ class WorkdayAdapter(BaseAdapter):
 
     def fetch_jobs(self) -> list[Job]:
         """Public entry point — wraps _fetch_all in _safe_fetch for error isolation."""
+        self.closed_source_ids.clear()
         return self._safe_fetch(self._fetch_all)
 
     # ── private helpers ────────────────────────────────────────────────────
 
     def _fetch_all(self) -> list[Job]:
         jobs: list[Job] = []
+        closed_source_ids: set[str] = set()
         with self._client() as client:
             client.headers["Referer"] = self._referer
             offset = 0
@@ -179,11 +182,17 @@ class WorkdayAdapter(BaseAdapter):
                 for posting in postings:
                     job = self._map_listing(posting)
                     if self.fetch_details:
-                        job = self._fetch_detail(client, job, posting)
+                        detail = self._fetch_detail(client, job, posting)
+                        if detail is None:
+                            if job.source_id != "unknown":
+                                closed_source_ids.add(job.source_id)
+                            continue
+                        job = detail
                     jobs.append(job)
                 offset += _PAGE_SIZE
                 if total and offset >= total:
                     break
+        self.closed_source_ids = closed_source_ids.difference(job.source_id for job in jobs)
         return jobs
 
     def _fetch_page(self, client: httpx.Client, offset: int) -> dict:
@@ -221,7 +230,7 @@ class WorkdayAdapter(BaseAdapter):
             ),
         )
 
-    def _fetch_detail(self, client: httpx.Client, job: Job, posting: dict) -> Job:
+    def _fetch_detail(self, client: httpx.Client, job: Job, posting: dict) -> Job | None:
         external_path = posting.get("externalPath") or ""
         if not external_path:
             return job
@@ -233,6 +242,14 @@ class WorkdayAdapter(BaseAdapter):
             # externalPath already starts with "/job/...", so do NOT add "/job" here —
             # that produced "/job/job/..." which Workday rejected with HTTP 422.
             resp = with_retry(lambda: client.get(f"{self._api_base}{external_path}"))
+            # The tenant's detail API can retire a posting before its feed drops it.
+            # An HTML 404 or a redirect can come from a proxy or a broken route.
+            content_type = resp.headers.get("content-type", "").split(";", 1)[0]
+            if not resp.history and (
+                resp.status_code == 410
+                or (resp.status_code == 404 and content_type == "application/json")
+            ):
+                return None
             resp.raise_for_status()
             info = resp.json().get("jobPostingInfo") or {}
         except Exception:

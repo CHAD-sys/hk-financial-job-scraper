@@ -376,3 +376,41 @@ def test_without_a_label_locations_come_from_the_feed(monkeypatch, listing_data,
     }
     got = {j.source_id: j.locations for j in adapter.fetch_jobs()}
     assert got and all(got[k] == v for k, v in expected.items() if k in got)
+
+
+@pytest.mark.parametrize(
+    ("status", "is_json", "expected_active"),
+    [(404, True, 0), (410, True, 0), (404, False, 1), (403, True, 1), (503, True, 1)],
+)
+def test_pipeline_retires_workday_listing_on_confirmed_closure(
+    adapter, tmp_path, monkeypatch, status, is_json, expected_active
+):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    from hk_jobs.pipeline import _run_company
+    from hk_jobs.storage import JobStore
+
+    now = datetime.now(timezone.utc)
+    original_handler = adapter._transport.handle_request
+    cfg = SimpleNamespace(
+        build_adapter=lambda: adapter, adapter="workday", slug="aia", name="AIA", config={}
+    )
+    args = SimpleNamespace(no_enrich=True, verbose=False, dry_run=False)
+
+    def respond(request):
+        if request.method == "GET":
+            if is_json:
+                return httpx.Response(status, json={})
+            return httpx.Response(status, text="<html>Not found</html>")
+        return original_handler(request)
+
+    with JobStore(str(tmp_path / "jobs.db")) as store:
+        _run_company(cfg, store, now, args)
+        monkeypatch.setattr(adapter._transport, "handle_request", respond)
+        result = _run_company(cfg, store, now + timedelta(minutes=1), args)
+        stats = store.stats()
+
+    assert stats["total"] == 2
+    assert stats["active"] == 2 * expected_active
+    assert result.deactivated == 2 * (1 - expected_active)
